@@ -13,6 +13,7 @@ import java.io.File
 import java.io.InputStreamReader
 import java.net.HttpURLConnection
 import java.net.URL
+import java.security.MessageDigest
 import java.time.Instant
 
 data class CatalogResult(
@@ -24,10 +25,11 @@ data class CatalogResult(
 )
 
 /**
- * Pure Native B2 Direct Catalog Repository.
- * - In `personal` flavor: signs `library.json` straight via GPT's CatalogSigner.java (1 bucket + 1 App, zero relay!)
- * - Caches the raw catalog JSON on local disk for instant <150ms cold launches across 3,535+ tracks
- * - Supports custom `library.json` URL and built-in Native Demo Studio Pack in `oss` flavor
+ * Pure Native Direct Catalog Repository.
+ * - Supports custom `library.json` HTTPS URL with per-URL disk caching, stale-while-revalidate,
+ *   and resilient offline fallback when the network or origin is unavailable.
+ * - In `personal` flavor: signs private S3/B2 `library.json` via CatalogSigner.java.
+ * - Falls back safely to built-in Native Studio Demo Pack when no live or cached catalog is available.
  */
 class CatalogRepository(private val context: Context) {
 
@@ -65,20 +67,22 @@ class CatalogRepository(private val context: Context) {
             return@withContext CatalogResult(demo, demo.size, "内置原生演播室 Demo", false)
         }
 
-        // Custom URL mode
+        // Custom URL mode: per-URL isolated cache + resilient network error & offline fallback
         if (mode == CatalogSourceMode.CUSTOM && customUrl.isNotBlank()) {
-            val rawJson = fetchText(customUrl.trim())
-            val parsed = parseCatalogV2(rawJson, extractOrigin(customUrl.trim()))
-            if (parsed.tracks.isNotEmpty()) {
-                cacheFile.writeText(rawJson)
-                return@withContext parsed.copy(sourceLabel = "自定义直连桶", isLiveBucket = true)
+            val customResult = loadCustomCatalog(
+                url = customUrl,
+                cacheDir = context.filesDir,
+                forceNetwork = forceNetwork,
+                fetcher = ::fetchText
+            )
+            if (customResult != null) {
+                return@withContext customResult
             }
         }
 
         // Auto mode -> Personal private B2 direct bucket if configured
         val creds = readPrivateCredentials()
         if (creds != null) {
-            // If disk cache exists and not forcing refresh, return cached immediately when offline
             val signedUrl = try {
                 CatalogSigner.sign(
                     BuildConfig.ORIGIN,
@@ -95,7 +99,7 @@ class CatalogRepository(private val context: Context) {
             if (signedUrl != null) {
                 if (!forceNetwork && cacheFile.isFile && cacheFile.length() > 1000) {
                     val cached = runCatching {
-                        parseCatalogV2(cacheFile.readText(), BuildConfig.ORIGIN)
+                        parseCatalogV2(cacheFile.readText(Charsets.UTF_8), BuildConfig.ORIGIN)
                     }.getOrNull()
                     if (cached != null && cached.tracks.isNotEmpty()) {
                         return@withContext cached.copy(
@@ -107,18 +111,18 @@ class CatalogRepository(private val context: Context) {
                 }
                 val liveJson = runCatching { fetchText(signedUrl) }.getOrNull()
                 if (!liveJson.isNullOrBlank()) {
-                    val parsed = parseCatalogV2(liveJson, BuildConfig.ORIGIN)
-                    if (parsed.tracks.isNotEmpty()) {
-                        runCatching { cacheFile.writeText(liveJson) }
-                        return@withContext parsed.copy(sourceLabel = "B2 私人无损直连", isLiveBucket = true)
+                    val parsed = runCatching { parseCatalogV2(liveJson, BuildConfig.ORIGIN) }.getOrNull()
+                    if (parsed != null && parsed.tracks.isNotEmpty()) {
+                        runCatching { writeTextAtomically(cacheFile, liveJson) }
+                        return@withContext parsed.copy(sourceLabel = "B2 私人无损直连", isLiveBucket = true, fromCache = false)
                     }
                 }
             }
 
             if (cacheFile.isFile && cacheFile.length() > 1000) {
-                val cached = runCatching { parseCatalogV2(cacheFile.readText(), BuildConfig.ORIGIN) }.getOrNull()
+                val cached = runCatching { parseCatalogV2(cacheFile.readText(Charsets.UTF_8), BuildConfig.ORIGIN) }.getOrNull()
                 if (cached != null && cached.tracks.isNotEmpty()) {
-                    return@withContext cached.copy(sourceLabel = "B2 离线索引", isLiveBucket = true)
+                    return@withContext cached.copy(sourceLabel = "B2 离线索引", isLiveBucket = true, fromCache = true)
                 }
             }
         }
@@ -144,95 +148,155 @@ class CatalogRepository(private val context: Context) {
         }
     }
 
-    private fun extractOrigin(urlStr: String): String {
-        return try {
-            val u = URL(urlStr)
-            "${u.protocol}://${u.host}${if (u.port > 0) ":${u.port}" else ""}"
-        } catch (_: Exception) {
-            ""
-        }
-    }
-
-    private fun resolveUrl(raw: String?, origin: String): String {
-        if (raw.isNullOrBlank()) return ""
-        val trimmed = raw.trim()
-        if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed
-        if (origin.isBlank()) return trimmed
-        return if (trimmed.startsWith("/")) "$origin$trimmed" else "$origin/$trimmed"
-    }
-
-    private fun parseCatalogV2(rawJson: String, origin: String): CatalogResult {
-        val root = JSONObject(rawJson)
-        val arr = root.optJSONArray("tracks") ?: return CatalogResult(emptyList(), 0, "", false)
-        val rawCount = arr.length()
-        val dedup = LinkedHashMap<String, Track>(rawCount)
-
-        for (i in 0 until rawCount) {
-            val obj = arr.optJSONObject(i) ?: continue
-            val sha = obj.optString("sha256", "").lowercase()
-            val id = obj.optString("id", "").ifBlank { sha.ifBlank { "track-$i" } }
-            val key = sha.ifBlank { id }
-            if (dedup.containsKey(key)) continue
-
-            val audioUrl = resolveUrl(obj.optString("url", ""), origin)
-            if (audioUrl.isBlank()) continue
-            val hqObj = obj.optJSONObject("hq")
-            val rawHq = hqObj?.optString("url", "")?.ifBlank { hqObj.optString("key", "") }
-                ?: obj.optString("hqUrl", "")
-            val hqAudioUrl = resolveUrl(rawHq, origin)
-
-            val coverObj = obj.optJSONObject("cover")
-            val rawCover = coverObj?.optString("url", "")
-                ?.ifBlank { obj.optString("coverUrl", "") }
-                ?: obj.optString("cover", "").takeIf { it.startsWith("http") || it.startsWith("/") }.orEmpty()
-            val coverUrl = resolveUrl(rawCover, origin)
-            val lrcObj = obj.optJSONObject("lyrics")
-            val lrcUrl = resolveUrl(lrcObj?.optString("url", ""), origin)
-            val wordObj = lrcObj?.optJSONObject("word")
-            val rawWordUrl = wordObj?.optString("url", "")
-                ?.ifBlank { wordObj.optString("key", "") }
-                .orEmpty()
-            val wordLyricsUrl = resolveUrl(rawWordUrl, origin)
-            val lrcSynced = (lrcObj?.optBoolean("synced", false) ?: false) || wordLyricsUrl.isNotBlank()
-
-            val track = Track(
-                id = id,
-                title = obj.optString("title", "未知曲目").ifBlank { "未知曲目" },
-                artist = obj.optString("artist", "未知歌手").ifBlank { "未知歌手" },
-                album = obj.optString("album", "").ifBlank { "单曲" },
-                durationSec = obj.optDouble("duration", 0.0).coerceAtLeast(0.0),
-                bits = obj.optInt("bits", 16).coerceAtLeast(16),
-                sampleRate = obj.optInt("sampleRate", 44100).coerceAtLeast(44100),
-                channels = obj.optInt("channels", 2).coerceAtLeast(1),
-                sizeBytes = obj.optLong("size", 0L),
-                sha256 = sha.ifBlank { "0".repeat(64) },
-                audioUrl = audioUrl,
-                hqAudioUrl = hqAudioUrl,
-                coverUrl = coverUrl,
-                lyricsUrl = lrcUrl,
-                wordLyricsUrl = wordLyricsUrl,
-                lyricsSynced = lrcSynced,
-                isDemo = false,
-                formatLabel = "FLAC"
-            )
-            dedup[key] = track
+    companion object {
+        internal fun customCacheFile(cacheDir: File, url: String): File {
+            val digest = MessageDigest.getInstance("SHA-256")
+                .digest(url.trim().toByteArray(Charsets.UTF_8))
+                .take(8)
+                .joinToString("") { "%02x".format(it) }
+            return File(cacheDir, "xipo-catalog-custom-$digest.json")
         }
 
-        // Backfill missing track covers from sibling tracks in the same album
-        val list = dedup.values.toList()
-        val albumCoverMap = HashMap<String, String>()
-        for (t in list) {
-            val albKey = t.album.trim().lowercase()
-            if (albKey.isNotBlank() && albKey != "单曲" && t.coverUrl.isNotBlank() && !albumCoverMap.containsKey(albKey)) {
-                albumCoverMap[albKey] = t.coverUrl
+        private fun writeTextAtomically(target: File, content: String) {
+            target.parentFile?.mkdirs()
+            val tmp = File(target.parentFile, "${target.name}.tmp")
+            tmp.writeText(content, Charsets.UTF_8)
+            if (!tmp.renameTo(target)) {
+                target.writeText(content, Charsets.UTF_8)
+                tmp.delete()
             }
         }
-        val enriched = list.map { t ->
-            if (t.coverUrl.isBlank()) {
-                val fallback = albumCoverMap[t.album.trim().lowercase()]
-                if (!fallback.isNullOrBlank()) t.copy(coverUrl = fallback) else t
-            } else t
+
+        internal fun loadCustomCatalog(
+            url: String,
+            cacheDir: File,
+            forceNetwork: Boolean,
+            fetcher: (String) -> String
+        ): CatalogResult? {
+            val cleanUrl = url.trim()
+            if (cleanUrl.isBlank()) return null
+
+            val origin = extractOrigin(cleanUrl)
+            val cache = customCacheFile(cacheDir, cleanUrl)
+
+            fun readCached(label: String): CatalogResult? {
+                if (!cache.isFile || cache.length() <= 2L) return null
+                val parsed = runCatching {
+                    parseCatalogV2(cache.readText(Charsets.UTF_8), origin)
+                }.getOrNull()
+                return if (parsed != null && parsed.tracks.isNotEmpty()) {
+                    parsed.copy(sourceLabel = label, isLiveBucket = true, fromCache = true)
+                } else {
+                    null
+                }
+            }
+
+            if (!forceNetwork) {
+                readCached("自定义直连桶 (本地缓存)")?.let { return it }
+            }
+
+            val liveJson = runCatching { fetcher(cleanUrl) }.getOrNull()
+            if (!liveJson.isNullOrBlank()) {
+                val parsed = runCatching { parseCatalogV2(liveJson, origin) }.getOrNull()
+                if (parsed != null && parsed.tracks.isNotEmpty()) {
+                    runCatching { writeTextAtomically(cache, liveJson) }
+                    return parsed.copy(sourceLabel = "自定义直连桶", isLiveBucket = true, fromCache = false)
+                }
+            }
+
+            return readCached("自定义直连桶 (离线索引)")
         }
-        return CatalogResult(enriched, rawCount, "", true)
+
+        internal fun extractOrigin(urlStr: String): String {
+            return try {
+                val u = URL(urlStr)
+                "${u.protocol}://${u.host}${if (u.port > 0) ":${u.port}" else ""}"
+            } catch (_: Exception) {
+                ""
+            }
+        }
+
+        internal fun resolveUrl(raw: String?, origin: String): String {
+            if (raw.isNullOrBlank()) return ""
+            val trimmed = raw.trim()
+            if (trimmed.startsWith("http://") || trimmed.startsWith("https://")) return trimmed
+            if (origin.isBlank()) return trimmed
+            return if (trimmed.startsWith("/")) "$origin$trimmed" else "$origin/$trimmed"
+        }
+
+        internal fun parseCatalogV2(rawJson: String, origin: String): CatalogResult {
+            val root = JSONObject(rawJson)
+            val arr = root.optJSONArray("tracks") ?: return CatalogResult(emptyList(), 0, "", false)
+            val rawCount = arr.length()
+            val dedup = LinkedHashMap<String, Track>(rawCount)
+
+            for (i in 0 until rawCount) {
+                val obj = arr.optJSONObject(i) ?: continue
+                val sha = obj.optString("sha256", "").lowercase()
+                val id = obj.optString("id", "").ifBlank { sha.ifBlank { "track-$i" } }
+                val key = sha.ifBlank { id }
+                if (dedup.containsKey(key)) continue
+
+                val audioUrl = resolveUrl(obj.optString("url", ""), origin)
+                if (audioUrl.isBlank()) continue
+                val hqObj = obj.optJSONObject("hq")
+                val rawHq = hqObj?.optString("url", "")?.ifBlank { hqObj.optString("key", "") }
+                    ?: obj.optString("hqUrl", "")
+                val hqAudioUrl = resolveUrl(rawHq, origin)
+
+                val coverObj = obj.optJSONObject("cover")
+                val rawCover = coverObj?.optString("url", "")
+                    ?.ifBlank { obj.optString("coverUrl", "") }
+                    ?: obj.optString("cover", "").takeIf { it.startsWith("http") || it.startsWith("/") }.orEmpty()
+                val coverUrl = resolveUrl(rawCover, origin)
+                val lrcObj = obj.optJSONObject("lyrics")
+                val lrcUrl = resolveUrl(lrcObj?.optString("url", ""), origin)
+                val wordObj = lrcObj?.optJSONObject("word")
+                val rawWordUrl = wordObj?.optString("url", "")
+                    ?.ifBlank { wordObj.optString("key", "") }
+                    .orEmpty()
+                val wordLyricsUrl = resolveUrl(rawWordUrl, origin)
+                val lrcSynced = (lrcObj?.optBoolean("synced", false) ?: false) || wordLyricsUrl.isNotBlank()
+
+                val track = Track(
+                    id = id,
+                    title = obj.optString("title", "未知曲目").ifBlank { "未知曲目" },
+                    artist = obj.optString("artist", "未知歌手").ifBlank { "未知歌手" },
+                    album = obj.optString("album", "").ifBlank { "单曲" },
+                    durationSec = obj.optDouble("duration", 0.0).coerceAtLeast(0.0),
+                    bits = obj.optInt("bits", 16).coerceAtLeast(16),
+                    sampleRate = obj.optInt("sampleRate", 44100).coerceAtLeast(44100),
+                    channels = obj.optInt("channels", 2).coerceAtLeast(1),
+                    sizeBytes = obj.optLong("size", 0L),
+                    sha256 = sha.ifBlank { "0".repeat(64) },
+                    audioUrl = audioUrl,
+                    hqAudioUrl = hqAudioUrl,
+                    coverUrl = coverUrl,
+                    lyricsUrl = lrcUrl,
+                    wordLyricsUrl = wordLyricsUrl,
+                    lyricsSynced = lrcSynced,
+                    isDemo = false,
+                    formatLabel = "FLAC"
+                )
+                dedup[key] = track
+            }
+
+            // Backfill missing track covers from sibling tracks in the same album
+            val list = dedup.values.toList()
+            val albumCoverMap = HashMap<String, String>()
+            for (t in list) {
+                val albKey = t.album.trim().lowercase()
+                if (albKey.isNotBlank() && albKey != "单曲" && t.coverUrl.isNotBlank() && !albumCoverMap.containsKey(albKey)) {
+                    albumCoverMap[albKey] = t.coverUrl
+                }
+            }
+            val enriched = list.map { t ->
+                if (t.coverUrl.isBlank()) {
+                    val fallback = albumCoverMap[t.album.trim().lowercase()]
+                    if (!fallback.isNullOrBlank()) t.copy(coverUrl = fallback) else t
+                } else t
+            }
+            return CatalogResult(enriched, rawCount, "", true)
+        }
     }
 }

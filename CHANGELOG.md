@@ -2,6 +2,18 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本 (SemVer)](https://semver.org/lang/zh-CN/) 规范。
 
+## [Unreleased]
+
+### Fixed
+- **自定义直连桶断网崩溃与离线缓存缺失（`CatalogRepository`）**：为 `CatalogSourceMode.CUSTOM` 增加按 URL 哈希隔离的本地磁盘缓存、冷启动优先读缓存（配合现有 SWR 后台静默刷新）以及断网/超时/异常 JSON 时的安全降级兜底，不再向 UI 抛出未捕获异常。
+
+### Added
+- 新增 `CatalogRepositoryTest.kt`（6 项单元测试，总计 27 项纯 JVM 单元测试），覆盖自定义曲库相对路径解析、同专辑封面回填、按 URL 缓存隔离与断网/坏响应兜底。
+- 在 `README.md` / `README_EN.md` 补充后续演进路线图（模块化拆分、WebDAV / OpenSubsonic 适配、真机性能实测与短期预签名参考），并在 `docs/GUIDE.md` 中补充 `personal` 风味静态只读凭据的安全边界警示。
+
+### Changed
+- 修正 `README.md`、`README_EN.md` 与 `AudioEnhanceProcessor.kt` 注释中的技术表述，将「零拷贝直通 / 彻底消除 GC 卡顿」统一为更严谨的「DSP 管线原样直通（PCM 样本比特级不变）/ 核心处理循环零临时对象分配，显著降低 GC 抖动风险」。
+
 ## [v1.0.14] - 2026-12-25
 
 ### Added

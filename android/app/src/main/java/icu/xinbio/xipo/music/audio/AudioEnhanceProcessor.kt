@@ -322,7 +322,7 @@ class AudioEnhanceProcessor : BaseAudioProcessor() {
 
         val mode = desiredMode
         val channels = inputAudioFormat.channelCount
-        // Fast zero-copy pass-through for non-stereo or settled bit-exact PURE mode
+        // Fast bit-exact PCM pass-through for non-stereo or settled PURE mode (copies buffer per BaseAudioProcessor contract; no DSP filtering/gain)
         if (channels != 2 || (mode == AudioEnhanceMode.PURE && kernel.isPureSettled())) {
             val out = replaceOutputBuffer(remaining)
             out.put(inputBuffer)

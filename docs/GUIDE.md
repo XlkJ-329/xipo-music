@@ -110,7 +110,7 @@ cd android
 ./gradlew testOssDebugUnitTest assembleOssDebug
 ```
 
-- **全部 21 项单元测试**（32-bit DSP、LFU-DA 智能缓存淘汰、逐字歌词解析、文件存储完整性与路径防穿越）在纯 JVM 环境运行，无需模拟器。
+- **全部 27 项单元测试**（32-bit DSP、LFU-DA 智能缓存淘汰、逐字歌词解析、自定义直连桶离线缓存与异常兜底、文件存储完整性与路径防穿越）在纯 JVM 环境运行，无需模拟器。
 - **Windows 路径提示**：请将仓库克隆在**纯英文路径**下运行 Gradle 单测，避免 Windows JVM 对含中文路径的 classpath 解析失败。
 - 产物路径：`android/app/build/outputs/apk/oss/debug/app-oss-debug.apk`
 
@@ -134,7 +134,10 @@ cd android
 
 ### 3. 可选：编译内嵌私有桶直连的 `personal` 风味
 
-如需将私有只读 S3 / B2 桶凭据编译进个人自用包并在端侧执行 AWS SigV4 预签名，可额外配置环境变量并执行 `assemblePersonalRelease`：
+> [!WARNING]
+> **安全边界提示**：`personal` 风味会把只读对象存储凭据打包进客户端并在端侧完成请求签名，**仅限个人私有设备自用，严禁公开分发或外传安装包**（即使为只读凭据，安装包外泄仍可能导致曲库泄露与流量滥用）。如需面向多人共享或公开运营，请改用服务端下发短期预签名 URL 或动态授权接口。
+
+如果你希望个人私用设备免配置直连私有对象存储桶，可额外提供环境变量构建 `assemblePersonalRelease`：
 
 - `XIPO_B2_ORIGIN` / `XIPO_B2_REGION` / `XIPO_B2_CATALOG`：S3 兼容桶域名、区域与清单对象 Key
 - `XIPO_AUTH_URL`（可选）：自建账号与云同步服务根地址（如 `https://auth.example.com/api/v1/`）

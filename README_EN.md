@@ -71,10 +71,10 @@ It follows a minimalist self-hosting philosophy: **place your lossless audio fil
   - Caches audio, album art (1 GB persistent `CoverImageCache`), and word-level lyrics together with SHA-256 verification and resumable downloads.
   - Configurable cache quota (2 GB – 50 GB / Unlimited) using **LFU-DA (Least Frequently Used with Dynamic Aging)** to protect all-time favorite tracks; offline downloads always preserve original lossless files.
 - **Zero-Allocation 32-bit Floating-Point DSP (`AudioEnhanceProcessor`)**
-  - **Bit-Perfect Original**: zero-copy passthrough.
-  - **Studio Master**: 4-band stereo EQ + gentle bus dynamics + soft clipping limiter.
+  - **DSP Bypass (Original)**: bit-exact PCM passthrough within the Media3 audio pipeline (no EQ, filtering, or gain applied; final hardware output depends on Android audio routing).
+  - **Studio Master**: real-time listening enhancement (4-band stereo EQ + gentle bus dynamics + soft clipping limiter; offline downloads keep untouched lossless files).
   - **Panorama Stereo**: <150 Hz mono bass anchoring + mid/high M/S soundstage widening & damped early reflections.
-  - Strict zero-allocation audio loop paired with a 32 MB lossless ring buffer to eliminate GC stutters.
+  - Strict zero-allocation audio processing loop paired with a 32 MB lossless buffer to significantly reduce GC stutter risk during playback.
 - **Real 1024-Point PCM FFT + Four Native OpenGL ES 3.0 3D Stages**
   - Extracts 128 logarithmic frequency bands and beat envelopes (~86 Hz lock-free bus) directly from decoded Media3 PCM—works accurately with speakers, Bluetooth headphones, and USB DACs alike.
   - Includes **Sonic Topography** (3D voxel sound terrain), **Star River** (deep-space stardust ribbons), **Cover Particles** (3D silk particle album cover), and **Panorama Immersive** (8D stereo beat waves).
@@ -112,13 +112,22 @@ cd xipo-music
 # 1. Run static security & icon integrity audit
 python scripts/verify-release.py
 
-# 2. Run all 21 pure-JVM unit tests and build the OSS debug APK
+# 2. Run all 27 pure-JVM unit tests and build the OSS debug APK
 cd android
 ./gradlew testOssDebugUnitTest assembleOssDebug
 ```
 
 Output APK: `android/app/build/outputs/apk/oss/debug/app-oss-debug.apk`.  
 See [docs/GUIDE.md](docs/GUIDE.md) for `library.json` schema, signed release builds, and optional cloud sync API details.
+
+---
+
+## 🗺️ Roadmap
+
+- **Reliability & Benchmarks**: Harden offline/poor-network playback (per-URL custom catalog caching & offline fallback now included) and publish real-device frame-rate, battery, and latency benchmarks.
+- **Modular Refactoring**: Split oversized UI and state files (`OverlayPanels.kt`, `XipoViewModel.kt`) into focused domain modules to make external contributions easier.
+- **Additional Library Backends**: Explore **WebDAV / SMB** and **OpenSubsonic (Navidrome)** source adapters reusing the native DSP, 3D stage, and word-lyrics pipeline.
+- **Auth & Form Factors**: Document short-lived presigned URL services for multi-user deployments and evaluate Android Auto support.
 
 ---
 
