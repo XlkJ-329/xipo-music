@@ -237,6 +237,7 @@ def generate_library(
             "title": meta.get("title") or fallback_title,
             "artist": meta.get("artist") or fallback_artist,
             "album": meta.get("album") or fallback_album,
+            "format": audio_path.suffix.lstrip(".").upper(),
             "duration": meta.get("duration", 0.0),
             "bits": meta.get("bits", 16),
             "sampleRate": meta.get("sampleRate", 44100),

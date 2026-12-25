@@ -2,14 +2,18 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本 (SemVer)](https://semver.org/lang/zh-CN/) 规范。
 
-## [Unreleased]
+## [v1.0.15] - 2026-12-26
 
 ### Fixed
-- **自定义直连桶断网崩溃与离线缓存缺失（`CatalogRepository`）**：为 `CatalogSourceMode.CUSTOM` 增加按 URL 哈希隔离的本地磁盘缓存、冷启动优先读缓存（配合现有 SWR 后台静默刷新）以及断网/超时/异常 JSON 时的安全降级兜底，不再向 UI 抛出未捕获异常。
+- **真正实现 HTTP Range 206 断点续传（`AudioCacheManager`）**：下载中断或网络超时时保留 `.part` 临时进度，重试自动携带 `Range: bytes=<offset>-` 续传拼接；仅在完整性/哈希校验失败时清理损坏临时文件，并兼容不支持 Range（回 200）与 `416` 边界响应。
+- **自定义直连桶断网崩溃与离线缓存缺失（`CatalogRepository`）**：为 `CatalogSourceMode.CUSTOM` 增加按 URL 哈希隔离的本地磁盘缓存、冷启动优先读缓存（配合现有 SWR 后台静默刷新）以及断网/超时/异常 JSON 时的安全降级兜底。
+- **修复 `--skip-hash` 缺失 SHA-256 导致的下载校验失败与缓存碰撞**：无内容哈希的曲目自动基于 URL 生成唯一稳定缓存键并标记 `hasContentHash = false`，避免多首曲目共用全零哈希或在下载后错误触发 SHA-256 失败。
+- **修复离线转存可能出现“假成功”（`AudioCacheManager` + `Store.promote`）**：加固跨挂载点原子转存回退逻辑，并校验目标文件确实落盘至 `offline` 目录后才返回成功。
+- **修复音频格式与采样率元数据硬编码**：按显式 `format`/`codec` 或 URL 扩展名真实识别 `FLAC / WAV / MP3 / M4A / AAC / OPUS / OGG` 等格式，不再强制将低采样率夹紧至 44100 Hz 或写死 `FLAC`；同步让 `tools/generate_library.py` 显式输出 `format` 字段。
 
 ### Added
-- 新增 `CatalogRepositoryTest.kt`（6 项单元测试，总计 27 项纯 JVM 单元测试），覆盖自定义曲库相对路径解析、同专辑封面回填、按 URL 缓存隔离与断网/坏响应兜底。
-- 在 `README.md` / `README_EN.md` 补充后续演进路线图（模块化拆分、WebDAV / OpenSubsonic 适配、真机性能实测与短期预签名参考），并在 `docs/GUIDE.md` 中补充 `personal` 风味静态只读凭据的安全边界警示。
+- 新增 `CatalogRepositoryTest.kt`（8 项）与 `AudioCacheResumeTest.kt`（6 项，内置真实本地 HTTP 206 断点续传联调），纯 JVM 单元测试增至 **35 项**。
+- 在 `README.md` / `README_EN.md` 补充后续演进路线图，并在 `docs/GUIDE.md` 中补充 `personal` 风味静态只读凭据的安全边界警示。
 
 ### Changed
 - 修正 `README.md`、`README_EN.md` 与 `AudioEnhanceProcessor.kt` 注释中的技术表述，将「零拷贝直通 / 彻底消除 GC 卡顿」统一为更严谨的「DSP 管线原样直通（PCM 样本比特级不变）/ 核心处理循环零临时对象分配，显著降低 GC 抖动风险」。

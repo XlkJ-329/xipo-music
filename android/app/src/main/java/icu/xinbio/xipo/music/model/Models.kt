@@ -157,7 +157,8 @@ data class Track(
     val isDemo: Boolean = false,
     val demoSeed: Int = 0,
     val demoLrc: String = "",
-    val formatLabel: String = "FLAC"
+    val formatLabel: String = "FLAC",
+    val hasContentHash: Boolean = true
 ) {
     val specBadge: String
         get() {

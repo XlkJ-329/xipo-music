@@ -110,7 +110,7 @@ cd android
 ./gradlew testOssDebugUnitTest assembleOssDebug
 ```
 
-- **全部 27 项单元测试**（32-bit DSP、LFU-DA 智能缓存淘汰、逐字歌词解析、自定义直连桶离线缓存与异常兜底、文件存储完整性与路径防穿越）在纯 JVM 环境运行，无需模拟器。
+- **全部 35 项单元测试**（32-bit DSP、LFU-DA 智能缓存淘汰、逐字歌词解析、自定义直连桶离线缓存与格式识别、HTTP 206 断点续传与防假成功转存、文件存储完整性与路径防穿越）在纯 JVM 环境运行，无需模拟器。
 - **Windows 路径提示**：请将仓库克隆在**纯英文路径**下运行 Gradle 单测，避免 Windows JVM 对含中文路径的 classpath 解析失败。
 - 产物路径：`android/app/build/outputs/apk/oss/debug/app-oss-debug.apk`
 

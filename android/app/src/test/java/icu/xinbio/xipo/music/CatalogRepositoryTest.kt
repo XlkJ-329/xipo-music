@@ -169,4 +169,69 @@ class CatalogRepositoryTest {
 
         assertNull(res)
     }
+
+    @Test
+    fun infersTrueAudioFormatsAndPreservesLowSampleRatesAndBitDepths() {
+        val json = """
+            {
+              "version": 2,
+              "tracks": [
+                {
+                  "id": "w1",
+                  "title": "Demo WAV",
+                  "artist": "Studio",
+                  "bits": 8,
+                  "sampleRate": 22050,
+                  "url": "/audio/voice.wav"
+                },
+                {
+                  "id": "m1",
+                  "title": "Podcast MP3",
+                  "artist": "Host",
+                  "sampleRate": 32000,
+                  "url": "/audio/talk.mp3?token=abc"
+                },
+                {
+                  "id": "o1",
+                  "title": "Explicit Opus",
+                  "artist": "Artist",
+                  "format": "opus",
+                  "sampleRate": 48000,
+                  "url": "/stream/12345"
+                }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = CatalogRepository.parseCatalogV2(json, "https://cdn.example.com")
+        assertEquals(3, parsed.tracks.size)
+        assertEquals("WAV", parsed.tracks[0].formatLabel)
+        assertEquals(8, parsed.tracks[0].bits)
+        assertEquals(22050, parsed.tracks[0].sampleRate)
+
+        assertEquals("MP3", parsed.tracks[1].formatLabel)
+        assertEquals(32000, parsed.tracks[1].sampleRate)
+
+        assertEquals("OPUS", parsed.tracks[2].formatLabel)
+    }
+
+    @Test
+    fun missingSha256GeneratesUniquePerUrlKeysAndFlagsHasContentHashFalse() {
+        val json = """
+            {
+              "version": 2,
+              "tracks": [
+                { "id": "s1", "title": "Song 1", "artist": "A", "url": "/a.wav" },
+                { "id": "s2", "title": "Song 2", "artist": "A", "url": "/b.wav" }
+              ]
+            }
+        """.trimIndent()
+
+        val parsed = CatalogRepository.parseCatalogV2(json, "https://cdn.example.com")
+        assertEquals(2, parsed.tracks.size)
+        assertFalse(parsed.tracks[0].hasContentHash)
+        assertFalse(parsed.tracks[1].hasContentHash)
+        assertNotEquals("0".repeat(64), parsed.tracks[0].sha256)
+        assertNotEquals(parsed.tracks[0].sha256, parsed.tracks[1].sha256)
+    }
 }

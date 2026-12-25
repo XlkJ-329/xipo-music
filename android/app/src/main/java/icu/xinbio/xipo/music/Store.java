@@ -40,7 +40,26 @@ public final class Store {
         return f;
     }
     public File promote(File f) throws IOException {
-        return Files.move(f.toPath(),new File(offline,f.getName()).toPath(),StandardCopyOption.ATOMIC_MOVE).toFile();
+        Path src = f.toPath();
+        Path dst = new File(offline, f.getName()).toPath();
+        try {
+            return Files.move(src, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING).toFile();
+        } catch (IOException atomicErr) {
+            Path tmp = new File(offline, f.getName() + ".promote.tmp").toPath();
+            try {
+                Files.copy(src, tmp, StandardCopyOption.REPLACE_EXISTING);
+                try {
+                    Files.move(tmp, dst, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (IOException renameErr) {
+                    Files.move(tmp, dst, StandardCopyOption.REPLACE_EXISTING);
+                }
+                Files.deleteIfExists(src);
+                return dst.toFile();
+            } catch (IOException fallbackErr) {
+                Files.deleteIfExists(tmp);
+                throw fallbackErr;
+            }
+        }
     }
     public static File[] list(File dir) {
         File[] files=dir.listFiles(f->f.isFile()&&HASH.matcher(f.getName()).matches());

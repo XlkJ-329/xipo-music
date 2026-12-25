@@ -16,8 +16,8 @@ android {
         applicationId 'icu.xinbio.xipo.music'
         minSdk 28
         targetSdk 36
-        versionCode 15
-        versionName '1.0.14'
+        versionCode 16
+        versionName '1.0.15'
         ['ORIGIN', 'REGION', 'CATALOG'].each { buildConfigField 'String', it, quoted('') }
         buildConfigField 'String', 'AUTH', quoted('')
         buildConfigField 'String', 'FEED', quoted('')

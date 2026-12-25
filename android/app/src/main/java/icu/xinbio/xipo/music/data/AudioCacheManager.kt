@@ -9,14 +9,16 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.FileOutputStream
+import java.io.IOException
 import java.net.HttpURLConnection
 import java.net.URL
 import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Pure Native Audio + Cover Art + Lyrics Cache & Offline Download Manager.
- * Wraps Store.java for lossless FLAC caching/offline storage with LRU eviction & SHA-256 verification,
- * and keeps each track's cover image & synced lyrics file cached/downloaded alongside the audio.
+ * Wraps Store.java for lossless caching/offline storage with HTTP Range resume,
+ * LFU-DA eviction, and SHA-256 verification (or size verification when a custom
+ * manifest omits content hashes), keeping cover art & synced lyrics in sync.
  */
 class AudioCacheManager(private val context: Context) {
     private val store = Store(context.cacheDir, context.filesDir)
@@ -27,7 +29,7 @@ class AudioCacheManager(private val context: Context) {
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
     @Volatile var maxCacheBytes: Long = 5L * 1024 * 1024 * 1024
     /**
-     * Optional smart LFU-DA retention scorer keyed by lowercase 64-hex audio sha256.
+     * Optional smart LFU-DA retention scorer keyed by lowercase 64-hex audio cache key.
      * Higher score = stronger protection (e.g. 200+ play evergreen classics & favorites stay cached).
      */
     @Volatile var retentionScoreProvider: ((sha256: String) -> Double)? = null
@@ -162,69 +164,33 @@ class AudioCacheManager(private val context: Context) {
             return@withContext true
         }
 
-        // If already in auto-cache and user requested offline download, atomically promote it!
+        // If already in auto-cache and user requested offline download, promote and verify it truly landed offline!
         if (offline) {
             val cached = store.find(hash, false)
             if (cached != null) {
-                runCatching { store.promote(cached) }
-                onProgress?.invoke(100)
-                return@withContext true
+                val promoted = promoteCachedToOffline(store, cached, hash)
+                if (promoted) {
+                    onProgress?.invoke(100)
+                    return@withContext true
+                }
             }
         }
 
         if (!inFlight.add(hash)) return@withContext false
         val targetDir = if (offline) store.offline else store.cache
-        val tmp = File(targetDir, "$hash.part")
-        val dest = File(targetDir, hash)
         try {
-            val conn = (URL(track.audioUrl).openConnection() as HttpURLConnection).apply {
-                connectTimeout = 15000
-                readTimeout = 30000
-                instanceFollowRedirects = true
-            }
-            try {
-                if (conn.responseCode !in 200..299) return@withContext false
-                val total = if (track.sizeBytes > 0) track.sizeBytes else conn.contentLengthLong
-                var downloaded = 0L
-                var lastPct = -1
-                conn.inputStream.use { input ->
-                    FileOutputStream(tmp).use { output ->
-                        val buf = ByteArray(65536)
-                        while (true) {
-                            val n = input.read(buf)
-                            if (n == -1) break
-                            output.write(buf, 0, n)
-                            downloaded += n
-                            if (onProgress != null && total > 0) {
-                                val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 99)
-                                if (pct != lastPct) {
-                                    lastPct = pct
-                                    onProgress(pct)
-                                }
-                            }
-                        }
-                    }
-                }
-            } finally {
-                conn.disconnect()
-            }
-
-            if (track.sizeBytes > 0) {
-                Store.verify(tmp, hash, track.sizeBytes)
-            }
-            if (dest.exists()) dest.delete()
-            if (!tmp.renameTo(dest)) {
-                tmp.copyTo(dest, overwrite = true)
-                tmp.delete()
-            }
-            if (!offline) {
+            val ok = downloadWithResume(
+                urlStr = track.audioUrl,
+                targetDir = targetDir,
+                cacheKey = hash,
+                expectedSize = track.sizeBytes,
+                verifyContentHash = track.hasContentHash,
+                onProgress = onProgress
+            )
+            if (ok && !offline) {
                 trimCache(maxCacheBytes)
             }
-            onProgress?.invoke(100)
-            true
-        } catch (_: Exception) {
-            tmp.delete()
-            false
+            ok
         } finally {
             inFlight.remove(hash)
         }
@@ -279,7 +245,9 @@ class AudioCacheManager(private val context: Context) {
         val hash = sha256.lowercase()
         if (Store.HASH.matcher(hash).matches()) {
             File(store.offline, hash).delete()
+            File(store.offline, "$hash.part").delete()
             File(store.cache, hash).delete()
+            File(store.cache, "$hash.part").delete()
             File(coverOfflineDir, "$hash.img").delete()
             File(coverCacheDir, "$hash.img").delete()
             File(lyricsOfflineDir, "$hash.lrc").delete()
@@ -292,6 +260,7 @@ class AudioCacheManager(private val context: Context) {
 
     fun clearAutoCache(): CacheStats {
         for (f in Store.list(store.cache)) f.delete()
+        store.cache.listFiles { f -> f.isFile && f.name.endsWith(".part") }?.forEach { it.delete() }
         coverCacheDir.listFiles()?.forEach { it.delete() }
         lyricsCacheDir.listFiles()?.forEach { it.delete() }
         File(context.cacheDir, "image_cache").deleteRecursively()
@@ -301,6 +270,7 @@ class AudioCacheManager(private val context: Context) {
 
     fun clearOfflineDownloads(): CacheStats {
         for (f in Store.list(store.offline)) f.delete()
+        store.offline.listFiles { f -> f.isFile && f.name.endsWith(".part") }?.forEach { it.delete() }
         coverOfflineDir.listFiles()?.forEach { it.delete() }
         lyricsOfflineDir.listFiles()?.forEach { it.delete() }
         return stats()
@@ -324,5 +294,174 @@ class AudioCacheManager(private val context: Context) {
             downloadedHashes = offline.map { it.name }.toSet(),
             cachedHashes = cached.map { it.name }.toSet()
         )
+    }
+
+    companion object {
+        internal fun promoteCachedToOffline(store: Store, cached: File, hash: String): Boolean {
+            val moved = runCatching { store.promote(cached) }.getOrNull() ?: return false
+            if (!moved.isFile || moved.length() <= 0L) return false
+            val verified = runCatching { store.find(hash, true) }.getOrNull()
+            return verified != null && verified.isFile && verified.length() > 0L
+        }
+
+        private fun parseContentRangeStart(header: String?): Long? {
+            if (header.isNullOrBlank()) return null
+            val m = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE).find(header.trim())
+                ?: return null
+            return m.groupValues[1].toLongOrNull()
+        }
+
+        private fun parseContentRangeTotal(header: String?): Long? {
+            if (header.isNullOrBlank()) return null
+            val m = Regex("""bytes\s+(\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE).find(header.trim())
+                ?: return null
+            return m.groupValues[3].toLongOrNull()
+        }
+
+        /**
+         * Resumable HTTP downloader with `.part` preservation on transient I/O errors
+         * and strict integrity verification before atomic commit.
+         */
+        internal fun downloadWithResume(
+            urlStr: String,
+            targetDir: File,
+            cacheKey: String,
+            expectedSize: Long,
+            verifyContentHash: Boolean,
+            onProgress: ((Int) -> Unit)? = null
+        ): Boolean {
+            targetDir.mkdirs()
+            val tmp = File(targetDir, "$cacheKey.part")
+            val dest = File(targetDir, cacheKey)
+
+            var existingBytes = if (tmp.isFile) tmp.length() else 0L
+            if (expectedSize > 0L && existingBytes > expectedSize) {
+                tmp.delete()
+                existingBytes = 0L
+            }
+
+            var needVerifyOnly = expectedSize > 0L && existingBytes == expectedSize
+            if (!needVerifyOnly) {
+                try {
+                    val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                        connectTimeout = 15000
+                        readTimeout = 30000
+                        instanceFollowRedirects = true
+                        if (existingBytes > 0L) {
+                            setRequestProperty("Range", "bytes=$existingBytes-")
+                        }
+                    }
+                    try {
+                        val code = conn.responseCode
+                        when {
+                            code == HttpURLConnection.HTTP_PARTIAL -> {
+                                val crHeader = conn.getHeaderField("Content-Range")
+                                val rangeStart = parseContentRangeStart(crHeader)
+                                val append = existingBytes > 0L && (rangeStart == null || rangeStart == existingBytes)
+                                val startOffset = if (append) existingBytes else 0L
+                                val total = when {
+                                    expectedSize > 0L -> expectedSize
+                                    else -> parseContentRangeTotal(crHeader)
+                                        ?: conn.contentLengthLong.takeIf { it > 0L }?.let { startOffset + it }
+                                        ?: -1L
+                                }
+                                streamToPart(conn, tmp, append, startOffset, total, onProgress)
+                            }
+                            code in 200..299 -> {
+                                val total = if (expectedSize > 0L) expectedSize else conn.contentLengthLong
+                                streamToPart(conn, tmp, append = false, startOffset = 0L, total = total, onProgress = onProgress)
+                            }
+                            code == 416 -> {
+                                // Requested range not satisfiable: either already complete or stale .part
+                                if (expectedSize > 0L && existingBytes == expectedSize) {
+                                    needVerifyOnly = true
+                                } else {
+                                    tmp.delete()
+                                    return false
+                                }
+                            }
+                            else -> return false
+                        }
+                    } finally {
+                        conn.disconnect()
+                    }
+                } catch (_: IOException) {
+                    // Keep valid partial progress for subsequent resume!
+                    if (tmp.isFile && tmp.length() == 0L) tmp.delete()
+                    return false
+                } catch (_: Exception) {
+                    return false
+                }
+            }
+
+            // Integrity verification before committing `.part` -> final destination
+            try {
+                if (!tmp.isFile || tmp.length() <= 0L) {
+                    tmp.delete()
+                    return false
+                }
+                if (expectedSize > 0L && tmp.length() != expectedSize) {
+                    // Truncated stream (e.g. server closed early): keep .part for next resume
+                    if (tmp.length() < expectedSize) return false
+                    tmp.delete()
+                    return false
+                }
+                if (verifyContentHash) {
+                    val verifySize = if (expectedSize > 0L) expectedSize else tmp.length()
+                    Store.verify(tmp, cacheKey, verifySize)
+                }
+            } catch (_: Exception) {
+                // Corrupt content or digest mismatch: discard broken .part
+                tmp.delete()
+                return false
+            }
+
+            if (dest.exists()) dest.delete()
+            if (!tmp.renameTo(dest)) {
+                try {
+                    tmp.copyTo(dest, overwrite = true)
+                    tmp.delete()
+                } catch (_: Exception) {
+                    return false
+                }
+            }
+            onProgress?.invoke(100)
+            return true
+        }
+
+        private fun streamToPart(
+            conn: HttpURLConnection,
+            tmp: File,
+            append: Boolean,
+            startOffset: Long,
+            total: Long,
+            onProgress: ((Int) -> Unit)?
+        ) {
+            var downloaded = startOffset
+            var lastPct = -1
+            if (onProgress != null && total > 0L && downloaded > 0L) {
+                val initPct = ((downloaded * 100L) / total).toInt().coerceIn(0, 99)
+                lastPct = initPct
+                onProgress(initPct)
+            }
+            conn.inputStream.use { input ->
+                FileOutputStream(tmp, append).use { output ->
+                    val buf = ByteArray(65536)
+                    while (true) {
+                        val n = input.read(buf)
+                        if (n == -1) break
+                        output.write(buf, 0, n)
+                        downloaded += n
+                        if (onProgress != null && total > 0L) {
+                            val pct = ((downloaded * 100L) / total).toInt().coerceIn(0, 99)
+                            if (pct != lastPct) {
+                                lastPct = pct
+                                onProgress(pct)
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

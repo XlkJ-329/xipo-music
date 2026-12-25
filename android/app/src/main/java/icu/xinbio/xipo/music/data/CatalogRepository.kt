@@ -224,21 +224,48 @@ class CatalogRepository(private val context: Context) {
             return if (trimmed.startsWith("/")) "$origin$trimmed" else "$origin/$trimmed"
         }
 
+        internal fun sha256Hex(input: String): String =
+            MessageDigest.getInstance("SHA-256")
+                .digest(input.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+
+        internal fun inferFormatLabel(explicitFormat: String?, audioUrl: String): String {
+            val cleanExplicit = explicitFormat?.trim()?.uppercase().orEmpty()
+            if (cleanExplicit.isNotBlank() && cleanExplicit.length <= 12) return cleanExplicit
+            val pathPart = audioUrl.substringBefore('?').substringBefore('#')
+            val ext = pathPart.substringAfterLast('.', "").lowercase()
+            return when (ext) {
+                "flac" -> "FLAC"
+                "wav" -> "WAV"
+                "mp3" -> "MP3"
+                "m4a" -> "M4A"
+                "aac" -> "AAC"
+                "opus" -> "OPUS"
+                "ogg", "oga" -> "OGG"
+                "alac" -> "ALAC"
+                "aiff", "aif" -> "AIFF"
+                else -> "AUDIO"
+            }
+        }
+
         internal fun parseCatalogV2(rawJson: String, origin: String): CatalogResult {
             val root = JSONObject(rawJson)
             val arr = root.optJSONArray("tracks") ?: return CatalogResult(emptyList(), 0, "", false)
             val rawCount = arr.length()
             val dedup = LinkedHashMap<String, Track>(rawCount)
+            val zeroHash = "0".repeat(64)
 
             for (i in 0 until rawCount) {
                 val obj = arr.optJSONObject(i) ?: continue
-                val sha = obj.optString("sha256", "").lowercase()
-                val id = obj.optString("id", "").ifBlank { sha.ifBlank { "track-$i" } }
-                val key = sha.ifBlank { id }
-                if (dedup.containsKey(key)) continue
-
                 val audioUrl = resolveUrl(obj.optString("url", ""), origin)
                 if (audioUrl.isBlank()) continue
+
+                val rawSha = obj.optString("sha256", "").trim().lowercase()
+                val validContentHash = rawSha.length == 64 && rawSha != zeroHash && rawSha.all { it in '0'..'9' || it in 'a'..'f' }
+                val effectiveHash = if (validContentHash) rawSha else sha256Hex("xipo-url:$audioUrl")
+                val id = obj.optString("id", "").ifBlank { if (validContentHash) rawSha else effectiveHash.take(16) }
+                val key = if (validContentHash) rawSha else id
+                if (dedup.containsKey(key)) continue
                 val hqObj = obj.optJSONObject("hq")
                 val rawHq = hqObj?.optString("url", "")?.ifBlank { hqObj.optString("key", "") }
                     ?: obj.optString("hqUrl", "")
@@ -258,17 +285,21 @@ class CatalogRepository(private val context: Context) {
                 val wordLyricsUrl = resolveUrl(rawWordUrl, origin)
                 val lrcSynced = (lrcObj?.optBoolean("synced", false) ?: false) || wordLyricsUrl.isNotBlank()
 
+                val parsedBits = obj.optInt("bits", 0).let { if (it > 0) it else 16 }
+                val parsedSampleRate = obj.optInt("sampleRate", 0).let { if (it > 0) it else 44100 }
+                val explicitFormat = obj.optString("format", "").ifBlank { obj.optString("codec", "") }
+
                 val track = Track(
                     id = id,
                     title = obj.optString("title", "未知曲目").ifBlank { "未知曲目" },
                     artist = obj.optString("artist", "未知歌手").ifBlank { "未知歌手" },
                     album = obj.optString("album", "").ifBlank { "单曲" },
                     durationSec = obj.optDouble("duration", 0.0).coerceAtLeast(0.0),
-                    bits = obj.optInt("bits", 16).coerceAtLeast(16),
-                    sampleRate = obj.optInt("sampleRate", 44100).coerceAtLeast(44100),
+                    bits = parsedBits,
+                    sampleRate = parsedSampleRate,
                     channels = obj.optInt("channels", 2).coerceAtLeast(1),
                     sizeBytes = obj.optLong("size", 0L),
-                    sha256 = sha.ifBlank { "0".repeat(64) },
+                    sha256 = effectiveHash,
                     audioUrl = audioUrl,
                     hqAudioUrl = hqAudioUrl,
                     coverUrl = coverUrl,
@@ -276,7 +307,8 @@ class CatalogRepository(private val context: Context) {
                     wordLyricsUrl = wordLyricsUrl,
                     lyricsSynced = lrcSynced,
                     isDemo = false,
-                    formatLabel = "FLAC"
+                    formatLabel = inferFormatLabel(explicitFormat, audioUrl),
+                    hasContentHash = validContentHash
                 )
                 dedup[key] = track
             }
