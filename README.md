@@ -146,7 +146,7 @@ cd xipo-music
 # 1. 运行脱敏与图标完整性审计
 python scripts/verify-release.py
 
-# 2. 运行全部 35 项纯 JVM 单元测试并编译开源调试包
+# 2. 运行全部 40 项纯 JVM 单元测试并编译开源调试包
 cd android
 ./gradlew testOssDebugUnitTest assembleOssDebug
 ```
@@ -170,7 +170,7 @@ xipo-music/
 │       │   ├── data/                    # 曲库解析、LFU-DA 缓存、歌词解析、拼音搜索、私人推荐
 │       │   ├── model/                   # 数据模型
 │       │   └── ui/                      # 平板 Bento 首页、手机双行播控栏、面板与详情页
-│       └── test/                        # 35 项纯 JVM 单元测试 (DSP / LFU-DA / 歌词 / 离线缓存 / HTTP 206 续传 / 存储校验)
+│       └── test/                        # 40 项纯 JVM 单元测试 (DSP / LFU-DA / 歌词 / 离线缓存 / HTTP 206+If-Range / 万级压测)
 ├── docs/
 │   ├── GUIDE.md                         # 曲库清单规范、本地编译与云同步接口手册
 │   ├── assets/                          # 项目 Logo

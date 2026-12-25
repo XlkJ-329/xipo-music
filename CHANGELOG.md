@@ -2,6 +2,15 @@
 
 本项目遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/) 与 [语义化版本 (SemVer)](https://semver.org/lang/zh-CN/) 规范。
 
+## [Unreleased]
+
+### Fixed
+- **严格校验 HTTP 206 `Content-Range` 与 `If-Range` / `ETag` 一致性（`AudioCacheManager`）**：收到 `206 Partial Content` 时严格验证 `Content-Range` 起始偏移、总长度与校验器（`ETag` / `Last-Modified`）；若服务端返回错位 Range 区间或远端文件已更新，立即拒绝该响应、丢弃不可信 `.part` 并自动发起干净全量重下，彻底避免无哈希曲库拼出损坏文件。
+- **将 `.part` 临时文件纳入容量统计与过期自动淘汰（`AudioCacheManager`）**：`stats()` 真实计入自动缓存与离线目录中的 `.part` / `.part.meta` 占用；新增 72 小时过期清理（跳过进行中任务），并在 `trimCache()` 容量超限时优先回收非活跃 `.part` 临时文件。
+
+### Added
+- 新增 4 项 `AudioCacheResumeTest` 回归测试（含错位 206 复现、`ETag`/`If-Range` 文件变更与陈旧 `.part` 清理）及 `CatalogScaleBenchmarkTest`（10,000 首曲库解析 + 拼音/别称索引与检索基准测试），纯 JVM 单元测试扩充至 **40 项**。
+
 ## [v1.0.15] - 2026-12-26
 
 ### Fixed

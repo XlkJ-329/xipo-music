@@ -112,7 +112,7 @@ cd xipo-music
 # 1. Run static security & icon integrity audit
 python scripts/verify-release.py
 
-# 2. Run all 35 pure-JVM unit tests and build the OSS debug APK
+# 2. Run all 40 pure-JVM unit tests and build the OSS debug APK
 cd android
 ./gradlew testOssDebugUnitTest assembleOssDebug
 ```

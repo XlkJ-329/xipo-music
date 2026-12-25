@@ -16,9 +16,9 @@ import java.util.concurrent.ConcurrentHashMap
 
 /**
  * Pure Native Audio + Cover Art + Lyrics Cache & Offline Download Manager.
- * Wraps Store.java for lossless caching/offline storage with HTTP Range resume,
- * LFU-DA eviction, and SHA-256 verification (or size verification when a custom
- * manifest omits content hashes), keeping cover art & synced lyrics in sync.
+ * Wraps Store.java for lossless caching/offline storage with strict HTTP Range (206)
+ * resume + If-Range/ETag validation, LFU-DA eviction, `.part` accounting & expiry cleanup,
+ * and SHA-256 verification (or size verification when a custom manifest omits content hashes).
  */
 class AudioCacheManager(private val context: Context) {
     private val store = Store(context.cacheDir, context.filesDir)
@@ -28,6 +28,7 @@ class AudioCacheManager(private val context: Context) {
     private val lyricsOfflineDir = File(context.filesDir, "xipo_lyrics_offline").apply { mkdirs() }
     private val inFlight = ConcurrentHashMap.newKeySet<String>()
     @Volatile var maxCacheBytes: Long = 5L * 1024 * 1024 * 1024
+    @Volatile var stalePartMaxAgeMs: Long = DEFAULT_STALE_PART_MAX_AGE_MS
     /**
      * Optional smart LFU-DA retention scorer keyed by lowercase 64-hex audio cache key.
      * Higher score = stronger protection (e.g. 200+ play evergreen classics & favorites stay cached).
@@ -155,6 +156,11 @@ class AudioCacheManager(private val context: Context) {
         val hash = track.sha256.lowercase()
         if (!Store.HASH.matcher(hash).matches()) return@withContext false
 
+        // Reclaim expired stale .part files opportunistically without touching active downloads
+        val activeSnapshot = inFlight.toSet()
+        pruneStaleParts(store.cache, activeSnapshot, stalePartMaxAgeMs)
+        pruneStaleParts(store.offline, activeSnapshot, stalePartMaxAgeMs)
+
         // Always ensure cover art & lyrics are cached/downloaded alongside the song
         cacheCompanionAssets(track, offline)
 
@@ -197,21 +203,45 @@ class AudioCacheManager(private val context: Context) {
     }
 
     /**
-     * Smart LFU-DA cache eviction: when auto-cache exceeds `maxBytes`, evicts the lowest retention-score
-     * tracks first (tie-breaking by oldest lastModified), protecting high-play-count evergreen classics,
-     * favorites, and playlist tracks even if not played recently, and removes companion cover/lyrics files.
+     * Smart LFU-DA cache eviction: accounts for both committed audio files and incomplete `.part`
+     * files, reclaims expired/inactive `.part` files first, then evicts lowest retention-score
+     * tracks (tie-breaking by oldest lastModified) along with companion cover/lyrics files.
      */
     fun trimCache(maxBytes: Long) {
         maxCacheBytes = maxBytes
+        val activeSnapshot = inFlight.toSet()
+        pruneStaleParts(store.cache, activeSnapshot, stalePartMaxAgeMs)
+        pruneStaleParts(store.offline, activeSnapshot, stalePartMaxAgeMs)
         if (maxBytes <= 0L) return
+
+        val files = Store.list(store.cache)
+        var sum = files.sumOf { it.length() } +
+            partFilesBytes(store.cache) +
+            dirBytes(coverCacheDir) +
+            dirBytes(lyricsCacheDir)
+        if (sum <= maxBytes) return
+
+        // Reclaim inactive incomplete `.part` files before evicting completed songs
+        val inactiveParts = store.cache.listFiles { f ->
+            f.isFile && f.name.endsWith(".part") && f.name.removeSuffix(".part").lowercase() !in activeSnapshot
+        }?.sortedBy { it.lastModified() }.orEmpty()
+        for (part in inactiveParts) {
+            if (sum <= maxBytes) break
+            val pSize = part.length()
+            if (part.delete()) sum -= pSize
+            val meta = File(store.cache, "${part.name}.meta")
+            if (meta.isFile) {
+                val mSize = meta.length()
+                if (meta.delete()) sum -= mSize
+            }
+        }
+        if (sum <= maxBytes) return
+
         val scorer = retentionScoreProvider
         if (scorer == null) {
             store.trim(maxBytes)
             return
         }
-        val files = Store.list(store.cache)
-        var sum = files.sumOf { it.length() } + dirBytes(coverCacheDir) + dirBytes(lyricsCacheDir)
-        if (sum <= maxBytes) return
 
         // Sort ascending by retention score (evict lowest-value casual/skipped songs first; keep 200-play classics!)
         val ranked = files.map { f ->
@@ -246,8 +276,10 @@ class AudioCacheManager(private val context: Context) {
         if (Store.HASH.matcher(hash).matches()) {
             File(store.offline, hash).delete()
             File(store.offline, "$hash.part").delete()
+            File(store.offline, "$hash.part.meta").delete()
             File(store.cache, hash).delete()
             File(store.cache, "$hash.part").delete()
+            File(store.cache, "$hash.part.meta").delete()
             File(coverOfflineDir, "$hash.img").delete()
             File(coverCacheDir, "$hash.img").delete()
             File(lyricsOfflineDir, "$hash.lrc").delete()
@@ -260,7 +292,7 @@ class AudioCacheManager(private val context: Context) {
 
     fun clearAutoCache(): CacheStats {
         for (f in Store.list(store.cache)) f.delete()
-        store.cache.listFiles { f -> f.isFile && f.name.endsWith(".part") }?.forEach { it.delete() }
+        clearPartFiles(store.cache)
         coverCacheDir.listFiles()?.forEach { it.delete() }
         lyricsCacheDir.listFiles()?.forEach { it.delete() }
         File(context.cacheDir, "image_cache").deleteRecursively()
@@ -270,7 +302,7 @@ class AudioCacheManager(private val context: Context) {
 
     fun clearOfflineDownloads(): CacheStats {
         for (f in Store.list(store.offline)) f.delete()
-        store.offline.listFiles { f -> f.isFile && f.name.endsWith(".part") }?.forEach { it.delete() }
+        clearPartFiles(store.offline)
         coverOfflineDir.listFiles()?.forEach { it.delete() }
         lyricsOfflineDir.listFiles()?.forEach { it.delete() }
         return stats()
@@ -283,8 +315,15 @@ class AudioCacheManager(private val context: Context) {
         val cached = Store.list(store.cache)
         val offline = Store.list(store.offline)
         val diskCovers = dirBytes(CoverImageCache.cacheDir(context))
-        val cBytes = cached.sumOf { it.length() } + dirBytes(coverCacheDir) + dirBytes(lyricsCacheDir) + diskCovers
-        val oBytes = offline.sumOf { it.length() } + dirBytes(coverOfflineDir) + dirBytes(lyricsOfflineDir)
+        val cBytes = cached.sumOf { it.length() } +
+            partFilesBytes(store.cache) +
+            dirBytes(coverCacheDir) +
+            dirBytes(lyricsCacheDir) +
+            diskCovers
+        val oBytes = offline.sumOf { it.length() } +
+            partFilesBytes(store.offline) +
+            dirBytes(coverOfflineDir) +
+            dirBytes(lyricsOfflineDir)
         return CacheStats(
             count = cached.size,
             bytes = cBytes,
@@ -297,6 +336,53 @@ class AudioCacheManager(private val context: Context) {
     }
 
     companion object {
+        const val DEFAULT_STALE_PART_MAX_AGE_MS: Long = 72L * 60 * 60 * 1000
+
+        private data class ContentRangeSpec(val start: Long, val end: Long, val total: Long?)
+        private data class PartValidatorMeta(val etag: String?, val lastModified: String?) {
+            fun ifRangeToken(): String? {
+                val e = etag?.trim().orEmpty()
+                if (e.isNotEmpty() && !e.startsWith("W/", ignoreCase = true)) return e
+                val lm = lastModified?.trim().orEmpty()
+                return lm.ifEmpty { null }
+            }
+        }
+
+        internal fun partFilesBytes(dir: File): Long =
+            dir.listFiles { f -> f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".part.meta")) }
+                ?.sumOf { it.length() } ?: 0L
+
+        private fun clearPartFiles(dir: File) {
+            dir.listFiles { f -> f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".part.meta")) }
+                ?.forEach { it.delete() }
+        }
+
+        internal fun pruneStaleParts(
+            dir: File,
+            activeKeys: Set<String>,
+            maxAgeMs: Long = DEFAULT_STALE_PART_MAX_AGE_MS,
+            nowMs: Long = System.currentTimeMillis()
+        ): Long {
+            if (!dir.isDirectory) return 0L
+            var reclaimed = 0L
+            val files = dir.listFiles { f ->
+                f.isFile && (f.name.endsWith(".part") || f.name.endsWith(".part.meta"))
+            } ?: return 0L
+
+            for (f in files) {
+                val isMeta = f.name.endsWith(".part.meta")
+                val key = (if (isMeta) f.name.removeSuffix(".part.meta") else f.name.removeSuffix(".part")).lowercase()
+                if (key in activeKeys) continue
+                val orphanedMeta = isMeta && !File(dir, "$key.part").isFile
+                val expired = maxAgeMs >= 0L && (nowMs - f.lastModified() >= maxAgeMs)
+                if (orphanedMeta || expired) {
+                    val sz = f.length()
+                    if (f.delete()) reclaimed += sz
+                }
+            }
+            return reclaimed
+        }
+
         internal fun promoteCachedToOffline(store: Store, cached: File, hash: String): Boolean {
             val moved = runCatching { store.promote(cached) }.getOrNull() ?: return false
             if (!moved.isFile || moved.length() <= 0L) return false
@@ -304,23 +390,63 @@ class AudioCacheManager(private val context: Context) {
             return verified != null && verified.isFile && verified.length() > 0L
         }
 
-        private fun parseContentRangeStart(header: String?): Long? {
+        private fun parseContentRange(header: String?): ContentRangeSpec? {
             if (header.isNullOrBlank()) return null
-            val m = Regex("""bytes\s+(\d+)-(\d+)/(\d+|\*)""", RegexOption.IGNORE_CASE).find(header.trim())
+            val m = Regex("""^bytes\s+(\d+)-(\d+)/(\d+|\*)$""", RegexOption.IGNORE_CASE).find(header.trim())
                 ?: return null
-            return m.groupValues[1].toLongOrNull()
+            val start = m.groupValues[1].toLongOrNull() ?: return null
+            val end = m.groupValues[2].toLongOrNull() ?: return null
+            if (end < start) return null
+            val totalRaw = m.groupValues[3]
+            val total = if (totalRaw == "*") null else totalRaw.toLongOrNull()
+            if (total != null && end >= total) return null
+            return ContentRangeSpec(start, end, total)
         }
 
-        private fun parseContentRangeTotal(header: String?): Long? {
-            if (header.isNullOrBlank()) return null
-            val m = Regex("""bytes\s+(\d+)-(\d+)/(\d+)""", RegexOption.IGNORE_CASE).find(header.trim())
-                ?: return null
-            return m.groupValues[3].toLongOrNull()
+        private fun readPartMeta(metaFile: File): PartValidatorMeta {
+            if (!metaFile.isFile) return PartValidatorMeta(null, null)
+            return runCatching {
+                var etag: String? = null
+                var lm: String? = null
+                for (line in metaFile.readLines(Charsets.UTF_8)) {
+                    when {
+                        line.startsWith("etag=") -> etag = line.removePrefix("etag=").trim().ifEmpty { null }
+                        line.startsWith("lastModified=") -> lm = line.removePrefix("lastModified=").trim().ifEmpty { null }
+                    }
+                }
+                PartValidatorMeta(etag, lm)
+            }.getOrDefault(PartValidatorMeta(null, null))
+        }
+
+        private fun writePartMeta(metaFile: File, etag: String?, lastModified: String?) {
+            val e = etag?.trim().orEmpty()
+            val lm = lastModified?.trim().orEmpty()
+            if (e.isEmpty() && lm.isEmpty()) {
+                metaFile.delete()
+                return
+            }
+            runCatching {
+                val sb = StringBuilder()
+                if (e.isNotEmpty()) sb.append("etag=").append(e).append('\n')
+                if (lm.isNotEmpty()) sb.append("lastModified=").append(lm).append('\n')
+                metaFile.writeText(sb.toString(), Charsets.UTF_8)
+            }
+        }
+
+        private fun validatorsConflict(saved: PartValidatorMeta, respEtag: String?, respLastMod: String?): Boolean {
+            val se = saved.etag?.trim().orEmpty()
+            val re = respEtag?.trim().orEmpty()
+            if (se.isNotEmpty() && re.isNotEmpty() && se != re) return true
+            val slm = saved.lastModified?.trim().orEmpty()
+            val rlm = respLastMod?.trim().orEmpty()
+            if (slm.isNotEmpty() && rlm.isNotEmpty() && slm != rlm) return true
+            return false
         }
 
         /**
-         * Resumable HTTP downloader with `.part` preservation on transient I/O errors
-         * and strict integrity verification before atomic commit.
+         * Resumable HTTP downloader with strict 206 Content-Range verification,
+         * If-Range / ETag / Last-Modified consistency protection, `.part` preservation on
+         * transient I/O errors, and integrity verification before atomic commit.
          */
         internal fun downloadWithResume(
             urlStr: String,
@@ -328,20 +454,29 @@ class AudioCacheManager(private val context: Context) {
             cacheKey: String,
             expectedSize: Long,
             verifyContentHash: Boolean,
-            onProgress: ((Int) -> Unit)? = null
+            onProgress: ((Int) -> Unit)? = null,
+            allowFullRetry: Boolean = true
         ): Boolean {
             targetDir.mkdirs()
             val tmp = File(targetDir, "$cacheKey.part")
+            val metaFile = File(targetDir, "$cacheKey.part.meta")
             val dest = File(targetDir, cacheKey)
+
+            fun discardPartial() {
+                tmp.delete()
+                metaFile.delete()
+            }
 
             var existingBytes = if (tmp.isFile) tmp.length() else 0L
             if (expectedSize > 0L && existingBytes > expectedSize) {
-                tmp.delete()
+                discardPartial()
                 existingBytes = 0L
             }
+            val savedMeta = if (existingBytes > 0L) readPartMeta(metaFile) else PartValidatorMeta(null, null)
 
             var needVerifyOnly = expectedSize > 0L && existingBytes == expectedSize
             if (!needVerifyOnly) {
+                var retryFullClean = false
                 try {
                     val conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
                         connectTimeout = 15000
@@ -349,35 +484,45 @@ class AudioCacheManager(private val context: Context) {
                         instanceFollowRedirects = true
                         if (existingBytes > 0L) {
                             setRequestProperty("Range", "bytes=$existingBytes-")
+                            savedMeta.ifRangeToken()?.let { setRequestProperty("If-Range", it) }
                         }
                     }
                     try {
                         val code = conn.responseCode
+                        val respEtag = conn.getHeaderField("ETag")
+                        val respLastMod = conn.getHeaderField("Last-Modified")
                         when {
                             code == HttpURLConnection.HTTP_PARTIAL -> {
-                                val crHeader = conn.getHeaderField("Content-Range")
-                                val rangeStart = parseContentRangeStart(crHeader)
-                                val append = existingBytes > 0L && (rangeStart == null || rangeStart == existingBytes)
-                                val startOffset = if (append) existingBytes else 0L
-                                val total = when {
-                                    expectedSize > 0L -> expectedSize
-                                    else -> parseContentRangeTotal(crHeader)
-                                        ?: conn.contentLengthLong.takeIf { it > 0L }?.let { startOffset + it }
-                                        ?: -1L
+                                val cr = parseContentRange(conn.getHeaderField("Content-Range"))
+                                val sizeMismatch = cr?.total != null && expectedSize > 0L && cr.total != expectedSize
+                                val validatorMismatch = validatorsConflict(savedMeta, respEtag, respLastMod)
+                                // Strict RFC 9110 check: 206 MUST match requested offset, size & validator
+                                if (existingBytes <= 0L || cr == null || cr.start != existingBytes || sizeMismatch || validatorMismatch) {
+                                    discardPartial()
+                                    retryFullClean = true
+                                } else {
+                                    if (!respEtag.isNullOrBlank() || !respLastMod.isNullOrBlank()) {
+                                        writePartMeta(metaFile, respEtag ?: savedMeta.etag, respLastMod ?: savedMeta.lastModified)
+                                    }
+                                    val total = when {
+                                        expectedSize > 0L -> expectedSize
+                                        cr.total != null -> cr.total
+                                        else -> conn.contentLengthLong.takeIf { it > 0L }?.let { existingBytes + it } ?: -1L
+                                    }
+                                    streamToPart(conn, tmp, append = true, startOffset = existingBytes, total = total, onProgress = onProgress)
                                 }
-                                streamToPart(conn, tmp, append, startOffset, total, onProgress)
                             }
                             code in 200..299 -> {
+                                writePartMeta(metaFile, respEtag, respLastMod)
                                 val total = if (expectedSize > 0L) expectedSize else conn.contentLengthLong
                                 streamToPart(conn, tmp, append = false, startOffset = 0L, total = total, onProgress = onProgress)
                             }
                             code == 416 -> {
-                                // Requested range not satisfiable: either already complete or stale .part
                                 if (expectedSize > 0L && existingBytes == expectedSize) {
                                     needVerifyOnly = true
                                 } else {
-                                    tmp.delete()
-                                    return false
+                                    discardPartial()
+                                    retryFullClean = true
                                 }
                             }
                             else -> return false
@@ -386,24 +531,40 @@ class AudioCacheManager(private val context: Context) {
                         conn.disconnect()
                     }
                 } catch (_: IOException) {
-                    // Keep valid partial progress for subsequent resume!
-                    if (tmp.isFile && tmp.length() == 0L) tmp.delete()
+                    // Keep valid partial progress + meta for subsequent resume!
+                    if (tmp.isFile && tmp.length() == 0L) discardPartial()
                     return false
                 } catch (_: Exception) {
                     return false
+                }
+
+                if (retryFullClean) {
+                    return if (allowFullRetry) {
+                        downloadWithResume(
+                            urlStr = urlStr,
+                            targetDir = targetDir,
+                            cacheKey = cacheKey,
+                            expectedSize = expectedSize,
+                            verifyContentHash = verifyContentHash,
+                            onProgress = onProgress,
+                            allowFullRetry = false
+                        )
+                    } else {
+                        false
+                    }
                 }
             }
 
             // Integrity verification before committing `.part` -> final destination
             try {
                 if (!tmp.isFile || tmp.length() <= 0L) {
-                    tmp.delete()
+                    discardPartial()
                     return false
                 }
                 if (expectedSize > 0L && tmp.length() != expectedSize) {
-                    // Truncated stream (e.g. server closed early): keep .part for next resume
+                    // Truncated stream (e.g. server closed early): keep .part + .meta for next resume
                     if (tmp.length() < expectedSize) return false
-                    tmp.delete()
+                    discardPartial()
                     return false
                 }
                 if (verifyContentHash) {
@@ -411,8 +572,8 @@ class AudioCacheManager(private val context: Context) {
                     Store.verify(tmp, cacheKey, verifySize)
                 }
             } catch (_: Exception) {
-                // Corrupt content or digest mismatch: discard broken .part
-                tmp.delete()
+                // Corrupt content or digest mismatch: discard broken .part + .meta
+                discardPartial()
                 return false
             }
 
@@ -425,6 +586,7 @@ class AudioCacheManager(private val context: Context) {
                     return false
                 }
             }
+            metaFile.delete()
             onProgress?.invoke(100)
             return true
         }

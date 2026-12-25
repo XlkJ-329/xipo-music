@@ -242,4 +242,151 @@ class AudioCacheResumeTest {
         assertNotNull(offline)
         assertEquals(2048L, offline!!.length())
     }
+
+    @Test
+    fun rejectsMisalignedHttp206ContentRangeAndRetriesCleanFullDownload() {
+        // Reproduces the exact review case: full="abcdefghij", local .part="abc",
+        // buggy server returns 206 Content-Range bytes 5-9/10 ("fghij") on Range request,
+        // then returns clean 200 full body when client drops Range and retries.
+        val full = "abcdefghij".toByteArray(Charsets.US_ASCII)
+        val badSlice = "fghij".toByteArray(Charsets.US_ASCII)
+        val reqCount = AtomicInteger(0)
+
+        MiniHttpServer { headers, out ->
+            reqCount.incrementAndGet()
+            if (headers["range"] != null) {
+                val head = "HTTP/1.1 206 Partial Content\r\n" +
+                    "Content-Range: bytes 5-9/10\r\n" +
+                    "Content-Length: ${badSlice.size}\r\n" +
+                    "Connection: close\r\n\r\n"
+                out.write(head.toByteArray(Charsets.ISO_8859_1))
+                out.write(badSlice)
+            } else {
+                val head = "HTTP/1.1 200 OK\r\n" +
+                    "Content-Length: ${full.size}\r\n" +
+                    "Connection: close\r\n\r\n"
+                out.write(head.toByteArray(Charsets.ISO_8859_1))
+                out.write(full)
+            }
+        }.use { srv ->
+            val dir = tmp.newFolder("misaligned-206")
+            val url = "http://127.0.0.1:${srv.port}/nohash.wav"
+            val key = CatalogRepository.sha256Hex("xipo-url:$url")
+            File(dir, "$key.part").writeBytes("abc".toByteArray(Charsets.US_ASCII))
+
+            val ok = AudioCacheManager.downloadWithResume(
+                urlStr = url,
+                targetDir = dir,
+                cacheKey = key,
+                expectedSize = full.size.toLong(),
+                verifyContentHash = false
+            )
+            assertTrue(ok)
+            assertEquals(2, reqCount.get())
+            assertArrayEquals(full, File(dir, key).readBytes())
+        }
+    }
+
+    @Test
+    fun failsCleanlyWithoutSavingCorruptFileWhenServerAlwaysReturnsMisaligned206() {
+        val badSlice = "fghij".toByteArray(Charsets.US_ASCII)
+        MiniHttpServer { _, out ->
+            val head = "HTTP/1.1 206 Partial Content\r\n" +
+                "Content-Range: bytes 5-9/10\r\n" +
+                "Content-Length: ${badSlice.size}\r\n" +
+                "Connection: close\r\n\r\n"
+            out.write(head.toByteArray(Charsets.ISO_8859_1))
+            out.write(badSlice)
+        }.use { srv ->
+            val dir = tmp.newFolder("always-bad-206")
+            val url = "http://127.0.0.1:${srv.port}/broken.wav"
+            val key = CatalogRepository.sha256Hex("xipo-url:$url")
+            File(dir, "$key.part").writeBytes("abc".toByteArray(Charsets.US_ASCII))
+
+            val ok = AudioCacheManager.downloadWithResume(
+                urlStr = url,
+                targetDir = dir,
+                cacheKey = key,
+                expectedSize = 10L,
+                verifyContentHash = false
+            )
+            assertFalse(ok)
+            assertFalse(File(dir, key).exists())
+            assertFalse(File(dir, "$key.part").exists())
+        }
+    }
+
+    @Test
+    fun restartsFullDownloadWhenRemoteEtagChangesOnResume() {
+        val oldData = "OLD_PREFIX_DATA_0000".toByteArray(Charsets.US_ASCII)
+        val newData = "NEW_VERSION_FILE_999".toByteArray(Charsets.US_ASCII)
+        val seenIfRange = AtomicReference<String?>(null)
+        val attempt = AtomicInteger(0)
+
+        MiniHttpServer { headers, out ->
+            val n = attempt.incrementAndGet()
+            if (n == 1) {
+                // Cut off after 6 bytes with ETag "v1"
+                val head = "HTTP/1.1 200 OK\r\n" +
+                    "ETag: \"v1\"\r\n" +
+                    "Content-Length: ${oldData.size}\r\n" +
+                    "Connection: close\r\n\r\n"
+                out.write(head.toByteArray(Charsets.ISO_8859_1))
+                out.write(oldData, 0, 6)
+            } else if (headers["range"] != null) {
+                seenIfRange.set(headers["if-range"])
+                // Simulate a server that returns 200 with new ETag "v2" when If-Range mismatches
+                val head = "HTTP/1.1 200 OK\r\n" +
+                    "ETag: \"v2\"\r\n" +
+                    "Content-Length: ${newData.size}\r\n" +
+                    "Connection: close\r\n\r\n"
+                out.write(head.toByteArray(Charsets.ISO_8859_1))
+                out.write(newData)
+            }
+        }.use { srv ->
+            val dir = tmp.newFolder("etag-ifrange")
+            val url = "http://127.0.0.1:${srv.port}/evolving.wav"
+            val key = CatalogRepository.sha256Hex("xipo-url:$url")
+
+            val first = AudioCacheManager.downloadWithResume(url, dir, key, oldData.size.toLong(), verifyContentHash = false)
+            assertFalse(first)
+            assertTrue(File(dir, "$key.part.meta").isFile)
+
+            val second = AudioCacheManager.downloadWithResume(url, dir, key, newData.size.toLong(), verifyContentHash = false)
+            assertTrue(second)
+            assertEquals("\"v1\"", seenIfRange.get())
+            assertArrayEquals(newData, File(dir, key).readBytes())
+            assertFalse(File(dir, "$key.part.meta").exists())
+        }
+    }
+
+    @Test
+    fun pruneStalePartsDeletesExpiredPartsButPreservesActiveAndFreshOnes() {
+        val dir = tmp.newFolder("stale-parts")
+        val now = 1_000_000_000L
+        val maxAge = 72L * 60 * 60 * 1000
+
+        val expiredKey = "1".repeat(64)
+        val activeKey = "2".repeat(64)
+        val freshKey = "3".repeat(64)
+        val orphanMetaKey = "4".repeat(64)
+
+        val expiredPart = File(dir, "$expiredKey.part").apply { writeBytes(ByteArray(1000)); setLastModified(now - maxAge - 5000) }
+        val expiredMeta = File(dir, "$expiredKey.part.meta").apply { writeText("etag=\"x\""); setLastModified(now - maxAge - 5000) }
+        val activePart = File(dir, "$activeKey.part").apply { writeBytes(ByteArray(2000)); setLastModified(now - maxAge - 5000) }
+        val freshPart = File(dir, "$freshKey.part").apply { writeBytes(ByteArray(3000)); setLastModified(now - 1000) }
+        val orphanMeta = File(dir, "$orphanMetaKey.part.meta").apply { writeText("etag=\"y\""); setLastModified(now - 1000) }
+
+        val beforeBytes = AudioCacheManager.partFilesBytes(dir)
+        assertTrue(beforeBytes >= 6000L)
+
+        val reclaimed = AudioCacheManager.pruneStaleParts(dir, activeKeys = setOf(activeKey), maxAgeMs = maxAge, nowMs = now)
+        assertTrue(reclaimed >= 1000L)
+        assertFalse(expiredPart.exists())
+        assertFalse(expiredMeta.exists())
+        assertFalse(orphanMeta.exists())
+        assertTrue(activePart.exists())
+        assertTrue(freshPart.exists())
+        assertEquals(5000L, AudioCacheManager.partFilesBytes(dir))
+    }
 }
