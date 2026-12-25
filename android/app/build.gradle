@@ -1,0 +1,181 @@
+plugins {
+    id 'com.android.application'
+    id 'org.jetbrains.kotlin.android'
+    id 'org.jetbrains.kotlin.plugin.compose'
+}
+
+def env = System.getenv()
+def root = rootProject.file('..').canonicalFile
+def quoted = { groovy.json.JsonOutput.toJson(it ?: '') }
+
+android {
+    namespace 'icu.xinbio.xipo.music'
+    compileSdk 36
+
+    defaultConfig {
+        applicationId 'icu.xinbio.xipo.music'
+        minSdk 28
+        targetSdk 36
+        versionCode 15
+        versionName '1.0.14'
+        ['ORIGIN', 'REGION', 'CATALOG'].each { buildConfigField 'String', it, quoted('') }
+        buildConfigField 'String', 'AUTH', quoted('')
+        buildConfigField 'String', 'FEED', quoted('')
+    }
+
+    buildFeatures {
+        compose true
+        buildConfig true
+    }
+
+    compileOptions {
+        sourceCompatibility JavaVersion.VERSION_21
+        targetCompatibility JavaVersion.VERSION_21
+    }
+
+    kotlinOptions {
+        jvmTarget = '21'
+    }
+
+    signingConfigs {
+        official {
+            if (env.XIPO_KEYSTORE) storeFile file(env.XIPO_KEYSTORE)
+            storePassword env.XIPO_KEYSTORE_PASS
+            keyAlias env.XIPO_KEY_ALIAS
+            keyPassword env.XIPO_KEY_PASS
+        }
+    }
+
+    buildTypes {
+        debug {
+            minifyEnabled false
+        }
+        release {
+            minifyEnabled false
+            signingConfig signingConfigs.official
+        }
+    }
+
+    flavorDimensions 'distribution'
+    productFlavors {
+        oss {
+            dimension 'distribution'
+        }
+        personal {
+            dimension 'distribution'
+            ['ORIGIN', 'REGION', 'CATALOG'].each { buildConfigField 'String', it, quoted(env['XIPO_B2_' + it]) }
+            buildConfigField 'String', 'AUTH', quoted(env.XIPO_AUTH_URL)
+            buildConfigField 'String', 'FEED', quoted(env.XIPO_FEED_ROOT)
+        }
+    }
+
+    sourceSets {
+        personal.assets.srcDir "$buildDir/restricted"
+    }
+
+    packaging {
+        resources {
+            excludes += '/META-INF/{AL2.0,LGPL2.1}'
+        }
+    }
+}
+
+dependencies {
+    def composeBom = platform('androidx.compose:compose-bom:2025.05.00')
+    implementation composeBom
+
+    implementation 'androidx.core:core-ktx:1.16.0'
+    implementation 'androidx.activity:activity-compose:1.10.1'
+    implementation 'androidx.lifecycle:lifecycle-runtime-ktx:2.9.0'
+    implementation 'androidx.lifecycle:lifecycle-runtime-compose:2.9.0'
+    implementation 'androidx.lifecycle:lifecycle-viewmodel-compose:2.9.0'
+
+    // Jetpack Compose Material 3 + Icons
+    implementation 'androidx.compose.ui:ui'
+    implementation 'androidx.compose.ui:ui-graphics'
+    implementation 'androidx.compose.material3:material3'
+    implementation 'androidx.compose.material:material-icons-extended'
+    implementation 'androidx.compose.animation:animation'
+
+    // Coroutines
+    implementation 'org.jetbrains.kotlinx:kotlinx-coroutines-android:1.10.1'
+
+    // AndroidX Media3 (ExoPlayer lossless FLAC + MediaSessionService + Lockscreen/Notification)
+    def media3Version = '1.6.1'
+    implementation "androidx.media3:media3-exoplayer:$media3Version"
+    implementation "androidx.media3:media3-session:$media3Version"
+    implementation "androidx.media3:media3-common:$media3Version"
+    implementation "androidx.media3:media3-datasource:$media3Version"
+
+    // High-performance async image loading + Dominant color extraction
+    implementation 'io.coil-kt:coil-compose:2.7.0'
+    implementation 'androidx.palette:palette-ktx:1.0.0'
+
+    // Fast native offline Chinese -> Pinyin search
+    implementation 'com.belerweb:pinyin4j:2.5.1'
+
+    testImplementation 'junit:junit:4.13.2'
+    testImplementation 'org.json:json:20240303'
+}
+
+tasks.register('verifyXipoSigning') {
+    doLast {
+        def cfg = android.signingConfigs.official
+        assert cfg.storeFile && !cfg.storeFile.canonicalFile.toPath().startsWith(root.toPath())
+        def ks = java.security.KeyStore.getInstance('JKS')
+        cfg.storeFile.withInputStream { ks.load(it, cfg.storePassword.toCharArray()) }
+        def cert = ks.getCertificate(cfg.keyAlias)
+        cert.checkValidity()
+        def fp = java.security.MessageDigest.getInstance('SHA-256').digest(cert.encoded).encodeHex().toString()
+        if (!fp.equalsIgnoreCase(new File(root, 'signing.sha256').text.trim())) {
+            throw new GradleException('Unexpected signer')
+        }
+        println "Release SHA256 $fp"
+    }
+}
+
+tasks.register('stageRead') {
+    doLast {
+        def src = file(env.XIPO_B2_READ_FILE ?: '.').canonicalFile
+        if (!src.isFile() || src.toPath().startsWith(root.toPath()) || src.readLines().size() != 2) {
+            throw new GradleException('External two-line read-only configuration required')
+        }
+        def digest = java.security.MessageDigest.getInstance('SHA-256').digest(src.bytes).encodeHex().toString()
+        if (digest != '2d7fdc28d83e49864a47b3441abab20328579c1d6b99a3c3e76989ed381215f7') {
+            throw new GradleException('Read-only file fingerprint mismatch')
+        }
+        if (!env.XIPO_B2_ORIGIN || !env.XIPO_B2_REGION || !env.XIPO_B2_CATALOG) {
+            throw new GradleException('Missing external catalog configuration')
+        }
+        def out = file("$buildDir/restricted/xipo-b2-read")
+        out.parentFile.mkdirs()
+        out.bytes = src.bytes
+    }
+}
+
+tasks.configureEach { t ->
+    if (t.name.startsWith('merge') && t.name.endsWith('Assets') && t.name.contains('Personal')) {
+        t.dependsOn 'stageRead'
+    }
+    if (t.name.startsWith('pre') && t.name.endsWith('ReleaseBuild')) {
+        t.dependsOn 'verifyXipoSigning'
+    }
+}
+
+tasks.withType(Test).configureEach {
+    testLogging { events 'passed', 'skipped', 'failed' }
+}
+
+['OssDebug', 'PersonalRelease', 'OssRelease', 'PersonalDebug'].each { variant ->
+    def flavor = variant.startsWith('Oss') ? 'oss' : 'personal'
+    def kind = variant.endsWith('Debug') ? 'debug' : 'release'
+    def audit = tasks.register("audit${variant}", Exec) {
+        workingDir root
+        dependsOn "package${variant}"
+        def args = [env.XIPO_PYTHON ?: 'python', 'scripts/verify-release.py', '--apk',
+            "$buildDir/outputs/apk/$flavor/$kind/app-${flavor}-${kind}.apk", '--flavor', flavor]
+        if (kind == 'debug') args.add('--debug')
+        commandLine args
+    }
+    tasks.matching { it.name == "assemble${variant}" }.configureEach { dependsOn audit }
+}

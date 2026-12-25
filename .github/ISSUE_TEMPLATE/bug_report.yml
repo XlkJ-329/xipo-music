@@ -1,0 +1,60 @@
+name: Bug Report / 缺陷反馈
+description: 报告播放卡顿、3D 渲染异常、歌词错位、曲库加载或 UI 适配问题
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        感谢反馈！请尽量补充复现步骤与设备信息，帮助我们更快定位问题。
+  - type: input
+    id: version
+    attributes:
+      label: 应用版本 / App Version
+      description: 可在「设置 → 关于」中查看
+      placeholder: 例如 v1.0.14 (oss)
+    validations:
+      required: true
+  - type: input
+    id: device
+    attributes:
+      label: 设备与系统 / Device & Android Version
+      placeholder: 例如 小米平板 6 Pro / Android 14（横屏或竖屏）
+    validations:
+      required: true
+  - type: dropdown
+    id: area
+    attributes:
+      label: 涉及模块 / Affected Module
+      options:
+        - 音频播放 / DSP 听感增强
+        - OpenGL 3D 声场舞台
+        - 逐字歌词 / LRC 解析
+        - 曲库接入 (library.json / S3 / R2 / B2)
+        - 智能缓存 / 离线下载
+        - 平板横屏 / 手机竖屏 UI 布局
+        - 编译 / 构建 / 工具脚本
+        - 其他
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: 复现步骤 / Steps to Reproduce
+      placeholder: |
+        1. 打开应用并切换至...
+        2. 播放某首 FLAC / MP3 曲目...
+        3. 观察到异常现象...
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: 期望表现与实际结果 / Expected vs Actual Behavior
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 截图、日志或补充信息 / Screenshots or Logs
+      description: 如有 logcat 片段或脱敏后的 library.json 片段，请粘贴在此处（注意隐藏私有域名和密钥）

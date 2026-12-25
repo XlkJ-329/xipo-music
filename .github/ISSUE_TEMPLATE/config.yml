@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: 曲库接入与本地编译手册
+    url: https://github.com/XlkJ-329/xipo-music/blob/main/docs/GUIDE.md
+    about: 查看 library.json 格式规范、逐字歌词标准与本地构建步骤
+  - name: 产品设计博客文章
+    url: https://blog.xinbio.xyz/posts/xipo-music
+    about: 阅读汐珀音乐的完整设计历程与实机界面解析

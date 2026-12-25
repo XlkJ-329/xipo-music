@@ -1,0 +1,43 @@
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/local.properties
+*.iml
+.idea/
+.kotlin/
+captures/
+.cxx/
+*.hprof
+
+# Signing & Secrets (NEVER commit)
+*.jks
+*.keystore
+*.p12
+*.pfx
+*.pem
+*.key
+*.dpapi
+.env
+.env.*
+xipo-b2-read
+
+# Build artifacts
+*.apk
+*.aab
+*.ap_
+*.dex
+
+# Python / Tools
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# OS & Editors
+.DS_Store
+Thumbs.db
+Desktop.ini
+*.swp
+*.swo
+*~
